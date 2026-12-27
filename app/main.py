@@ -1,31 +1,47 @@
 from __future__ import annotations
 
+import logging
 import math
 import tempfile
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import demucs.api
 import librosa
 import numpy as np
-from scipy.ndimage import median_filter
+import soundfile as sf
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
+from scipy.ndimage import median_filter
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("pitch_server")
 
 app = FastAPI(
     title="Pitch Server",
-    description="Extract a vocal pitch track from an uploaded MP3 file.",
-    version="0.1.0",
+    description="Analyze and compare vocal melodies in uploaded MP3 files.",
+    version="0.2.0",
 )
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 _separator = None
 _separator_lock = threading.Lock()
+_whisper_model = None
+_whisper_lock = threading.Lock()
 
 
 def midi_to_note(midi: int) -> str:
     return f"{NOTE_NAMES[midi % 12]}{midi // 12 - 1}"
+
+
+@app.get("/", include_in_schema=False)
+def comparison_page() -> FileResponse:
+    return FileResponse(Path(__file__).parent / "static" / "index.html")
 
 
 @app.get("/health")
@@ -36,19 +52,68 @@ def health() -> dict[str, str]:
 def get_separator() -> demucs.api.Separator:
     global _separator
     if _separator is None:
+        logger.info("Loading Demucs vocal separation model on CPU")
         _separator = demucs.api.Separator(model="htdemucs", device="cpu", shifts=1)
     return _separator
+
+
+def get_whisper_model() -> Any:
+    global _whisper_model
+    if _whisper_model is None:
+        from faster_whisper import WhisperModel
+
+        logger.info("Loading Faster-Whisper small multilingual model on CPU (int8)")
+        _whisper_model = WhisperModel("small", device="cpu", compute_type="int8")
+    return _whisper_model
+
+
+def transcribe_vocals(vocals: np.ndarray, sample_rate: int, filename: str) -> tuple[list[dict], Optional[str]]:
+    mono = np.mean(vocals, axis=0).astype(np.float32, copy=False)
+    audio_16k = librosa.resample(mono, orig_sr=sample_rate, target_sr=16000)
+    with _whisper_lock:
+        model = get_whisper_model()
+        logger.info("Transcribing vocal stem: %s", filename)
+        segments, info = model.transcribe(
+            audio_16k,
+            beam_size=5,
+            word_timestamps=True,
+            vad_filter=False,
+        )
+        words = []
+        for segment in segments:
+            if segment.words:
+                for word in segment.words:
+                    text = word.word.strip()
+                    if text:
+                        words.append(
+                            {
+                                "text": text,
+                                "start_seconds": round(float(word.start), 3),
+                                "end_seconds": round(float(word.end), 3),
+                            }
+                        )
+            elif segment.text.strip():
+                words.append(
+                    {
+                        "text": segment.text.strip(),
+                        "start_seconds": round(float(segment.start), 3),
+                        "end_seconds": round(float(segment.end), 3),
+                    }
+                )
+    return words, getattr(info, "language", None)
 
 
 @app.post("/analyze")
 def analyze_audio(
     file: UploadFile = File(...),
     include_frames: bool = Query(False, description="附加每 0.1 秒取樣的音高資料"),
+    include_lyrics: bool = Query(False, description="轉錄分離後的人聲並回傳詞級時間"),
 ) -> dict:
-    """Separate vocals from an MP3 upload, then estimate the vocal pitch track."""
+    """Separate vocals from an MP3 upload, then estimate vocal pitch."""
     if not file.filename or not file.filename.lower().endswith(".mp3"):
         raise HTTPException(status_code=415, detail="目前只接受 MP3 音檔")
 
+    logger.info("Analyze started: %s", file.filename)
     raw = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="音檔大小上限為 25 MB")
@@ -56,11 +121,10 @@ def analyze_audio(
         raise HTTPException(status_code=400, detail="上傳的音檔是空的")
 
     try:
-        # Demucs/torchaudio decodes MP3 and extracts the vocal stem. Keep the
-        # model cached, and serialize access because one model serves requests.
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_audio = Path(temp_dir) / "upload.mp3"
             temp_audio.write_bytes(raw)
+            logger.info("Separating vocals: %s", file.filename)
             with _separator_lock:
                 separator = get_separator()
                 _, separated = separator.separate_audio_file(str(temp_audio))
@@ -69,6 +133,7 @@ def analyze_audio(
     except HTTPException:
         raise
     except Exception as exc:
+        logger.exception("Vocal separation failed: %s", file.filename)
         raise HTTPException(
             status_code=422,
             detail="MP3 解碼或人聲分離失敗。首次執行會下載模型，請稍後重試。",
@@ -80,8 +145,7 @@ def analyze_audio(
     if len(mono) < sample_rate * 0.05:
         raise HTTPException(status_code=400, detail="音檔至少需要 0.05 秒")
 
-    # pYIN estimates one fundamental pitch at a time, which suits a solo voice
-    # or instrument. The hop size sets the output spacing to about 5.8 ms.
+    logger.info("Estimating vocal pitch: %s", file.filename)
     hop_length = 256
     try:
         f0, voiced_flag, voiced_probability = librosa.pyin(
@@ -93,19 +157,16 @@ def analyze_audio(
             hop_length=hop_length,
         )
     except Exception as exc:
+        logger.exception("Pitch estimation failed: %s", file.filename)
         raise HTTPException(status_code=422, detail="人聲音高分析失敗") from exc
 
     frame_times = np.arange(len(f0), dtype=np.float64) * hop_length / sample_rate
     frame_midi = np.full(len(f0), -1, dtype=np.int32)
     voiced = voiced_flag & np.isfinite(f0)
     frame_midi[voiced] = np.rint(librosa.hz_to_midi(f0[voiced])).astype(np.int32)
-
-    # Reduce frame-to-frame octave/semitone flicker from the vocal separator.
-    # Nine frames are about 52 ms at the current hop size.
     if len(frame_midi) >= 9:
         frame_midi = median_filter(frame_midi, size=9, mode="nearest")
 
-    # Bridge short unvoiced gaps only when the same note is present on both sides.
     max_gap = max(1, round(0.12 * sample_rate / hop_length))
     index = 0
     while index < len(frame_midi):
@@ -124,7 +185,6 @@ def analyze_audio(
         ):
             frame_midi[gap_start:index] = frame_midi[gap_start - 1]
 
-    # Collapse adjacent frames with the same estimated note into readable events.
     note_events = []
     start = None
     current_midi = None
@@ -178,6 +238,19 @@ def analyze_audio(
             )
         result["frames"] = frames
 
+    if include_lyrics:
+        try:
+            logger.info("Starting vocal transcription: %s", file.filename)
+            words, language = transcribe_vocals(vocals, sample_rate, file.filename)
+            result["lyrics_words"] = words
+            result["transcription_language"] = language
+            result["lyrics_status"] = "ok" if words else "no_words_detected"
+        except Exception:
+            logger.exception("Vocal transcription failed: %s", file.filename)
+            result["lyrics_words"] = []
+            result["lyrics_status"] = "failed"
+
+    logger.info("Analyze completed: %s; %d note events", file.filename, len(note_events))
     return result
 
 
@@ -187,9 +260,6 @@ def find_similar_sections(events_a: list[dict], events_b: list[dict]) -> list[di
     notes_b = [event for event in events_b if "midi" in event]
     intervals_a = [notes_a[i + 1]["midi"] - notes_a[i]["midi"] for i in range(len(notes_a) - 1)]
     intervals_b = [notes_b[i + 1]["midi"] - notes_b[i]["midi"] for i in range(len(notes_b) - 1)]
-
-    # Seed on six note-to-note intervals. A one-semitone tolerance handles a
-    # few altered notes; comparing intervals ignores an overall transposition.
     anchor_size = 6
     if len(intervals_a) < anchor_size or len(intervals_b) < anchor_size:
         return []
@@ -203,9 +273,6 @@ def find_similar_sections(events_a: list[dict], events_b: list[dict]) -> list[di
             ]
             if max(anchor_diffs) > 1:
                 continue
-
-            # Keep only maximal runs so one passage does not produce many
-            # shorter overlapping matches.
             if (
                 start_a > 0
                 and start_b > 0
@@ -215,17 +282,13 @@ def find_similar_sections(events_a: list[dict], events_b: list[dict]) -> list[di
 
             length = anchor_size
             total_difference = sum(anchor_diffs)
-            while (
-                start_a + length < len(intervals_a)
-                and start_b + length < len(intervals_b)
-            ):
+            while start_a + length < len(intervals_a) and start_b + length < len(intervals_b):
                 difference = abs(intervals_a[start_a + length] - intervals_b[start_b + length])
                 if difference > 1:
                     break
                 total_difference += difference
                 length += 1
 
-            note_count = length + 1
             start_event_a = notes_a[start_a]
             end_event_a = notes_a[start_a + length]
             start_event_b = notes_b[start_b]
@@ -243,7 +306,7 @@ def find_similar_sections(events_a: list[dict], events_b: list[dict]) -> list[di
                         "start_seconds": start_event_b["start_seconds"],
                         "end_seconds": end_event_b["end_seconds"],
                     },
-                    "matched_notes": note_count,
+                    "matched_notes": length + 1,
                     "melody_similarity": round(score, 3),
                     "tempo_ratio_b_to_a": round(duration_b / duration_a, 3) if duration_a > 0 else None,
                 }
@@ -272,20 +335,119 @@ def find_similar_sections(events_a: list[dict], events_b: list[dict]) -> list[di
     return selected
 
 
+def align_words_to_pitch(words: list[dict], events: list[dict], start: float, end: float) -> list[dict]:
+    aligned = []
+    for word in words:
+        word_start = word["start_seconds"]
+        word_end = word["end_seconds"]
+        if word_end <= start or word_start >= end:
+            continue
+        pitches = [
+            {
+                "note": event["note"],
+                "pitch_hz": event["pitch_hz"],
+                "start_seconds": event["start_seconds"],
+                "end_seconds": event["end_seconds"],
+            }
+            for event in events
+            if event["end_seconds"] > word_start and event["start_seconds"] < word_end
+        ]
+        aligned.append(
+            {
+                "word": word["text"],
+                "start_seconds": word_start,
+                "end_seconds": word_end,
+                "pitches": pitches,
+            }
+        )
+    return aligned
+
+
+def union_duration(ranges: list[tuple[float, float]]) -> float:
+    if not ranges:
+        return 0.0
+    ranges.sort()
+    total = 0.0
+    current_start, current_end = ranges[0]
+    for start, end in ranges[1:]:
+        if start <= current_end:
+            current_end = max(current_end, end)
+        else:
+            total += current_end - current_start
+            current_start, current_end = start, end
+    return total + current_end - current_start
+
+
 @app.post("/compare")
 def compare_songs(
     file_a: UploadFile = File(..., description="第一首 MP3"),
     file_b: UploadFile = File(..., description="第二首 MP3"),
 ) -> dict:
     """Compare vocal melody passages between two MP3 files."""
-    result_a = analyze_audio(file_a, include_frames=False)
-    result_b = analyze_audio(file_b, include_frames=False)
+    logger.info("Comparison started: %s vs %s", file_a.filename, file_b.filename)
+    result_a = analyze_audio(file_a, include_frames=False, include_lyrics=True)
+    result_b = analyze_audio(file_b, include_frames=False, include_lyrics=True)
+    logger.info("Matching vocal melody contours")
     matches = find_similar_sections(result_a["note_events"], result_b["note_events"])
+
+    for match in matches:
+        a_start, a_end = match["song_a"]["start_seconds"], match["song_a"]["end_seconds"]
+        b_start, b_end = match["song_b"]["start_seconds"], match["song_b"]["end_seconds"]
+        match["lyrics_a"] = " ".join(
+            word["text"] for word in result_a.get("lyrics_words", [])
+            if word["end_seconds"] > a_start and word["start_seconds"] < a_end
+        )
+        match["lyrics_b"] = " ".join(
+            word["text"] for word in result_b.get("lyrics_words", [])
+            if word["end_seconds"] > b_start and word["start_seconds"] < b_end
+        )
+        match["pitch_by_word_a"] = align_words_to_pitch(
+            result_a.get("lyrics_words", []), result_a["note_events"], a_start, a_end
+        )
+        match["pitch_by_word_b"] = align_words_to_pitch(
+            result_b.get("lyrics_words", []), result_b["note_events"], b_start, b_end
+        )
+
+    duration_a = result_a["duration_seconds"]
+    duration_b = result_b["duration_seconds"]
+    covered_a = union_duration([
+        (match["song_a"]["start_seconds"], match["song_a"]["end_seconds"])
+        for match in matches
+    ])
+    covered_b = union_duration([
+        (match["song_b"]["start_seconds"], match["song_b"]["end_seconds"])
+        for match in matches
+    ])
+    weight_total = sum(match["matched_notes"] for match in matches)
+    overall_score = (
+        sum(match["melody_similarity"] * match["matched_notes"] for match in matches) / weight_total
+        if weight_total else 0.0
+    )
+    summary = {
+        "similar_section_count": len(matches),
+        "overall_melody_similarity": round(overall_score, 3),
+        "song_a_duration_seconds": duration_a,
+        "song_b_duration_seconds": duration_b,
+        "song_a_covered_seconds": round(covered_a, 2),
+        "song_b_covered_seconds": round(covered_b, 2),
+        "song_a_coverage_percent": round(100 * covered_a / duration_a, 2) if duration_a else 0,
+        "song_b_coverage_percent": round(100 * covered_b / duration_b, 2) if duration_b else 0,
+        "score_note": "旋律分數比較人聲音程輪廓，不是歌曲抄襲機率；歌詞由語音辨識模型估計。",
+    }
+    logger.info(
+        "Comparison completed: %d sections; overall vocal contour score %.3f",
+        len(matches), overall_score,
+    )
     return {
         "song_a": result_a["filename"],
         "song_b": result_b["filename"],
         "comparison_basis": "vocals_only_transposition_tolerant_melody_intervals",
         "tolerance": "允許每個相鄰音程最多差 1 個半音；整體移調不影響比對",
         "minimum_match_notes": 7,
+        "transcription_status": {
+            "song_a": result_a.get("lyrics_status", "unknown"),
+            "song_b": result_b.get("lyrics_status", "unknown"),
+        },
+        "summary": summary,
         "similar_sections": matches,
     }

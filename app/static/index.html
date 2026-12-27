@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>人聲旋律比對</title>
+  <style>
+    :root { color-scheme: light; --ink:#182230; --muted:#64748b; --line:#dbe3ee; --paper:#f5f7fb; --blue:#3157c8; --teal:#0d9488; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--paper); color:var(--ink); font:15px/1.55 system-ui,"Microsoft JhengHei",sans-serif; }
+    main { max-width:1120px; margin:36px auto; padding:0 20px 56px; }
+    h1 { margin:0 0 6px; font-size:30px; }
+    h2 { margin:0 0 14px; font-size:20px; }
+    h3 { margin:0; font-size:17px; }
+    p { color:var(--muted); }
+    .panel,.match-card { background:white; border:1px solid var(--line); border-radius:14px; padding:20px; box-shadow:0 3px 12px #172b4d08; }
+    .upload-grid,.summary-grid,.audio-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
+    label { display:block; font-weight:650; margin:8px 0; }
+    input[type=file] { width:100%; padding:12px; border:1px solid var(--line); border-radius:9px; background:#fbfcfe; }
+    button { border:0; border-radius:9px; padding:11px 17px; background:var(--blue); color:white; font-weight:700; cursor:pointer; }
+    button:disabled { opacity:.6; cursor:wait; }
+    .submit-row { display:flex; align-items:center; gap:14px; margin-top:16px; }
+    #status { color:var(--muted); }
+    #results { margin-top:22px; display:grid; gap:18px; }
+    .summary-grid { grid-template-columns:repeat(4,minmax(0,1fr)); }
+    .metric { border:1px solid var(--line); border-radius:10px; padding:14px; background:#fbfcff; }
+    .metric strong { display:block; font-size:24px; color:var(--blue); }
+    .metric span { display:block; font-size:13px; color:var(--muted); }
+    .muted { color:var(--muted); font-size:13px; }
+    .timeline { width:100%; height:auto; display:block; margin:12px 0 4px; }
+    .track-label { fill:#344256; font-size:15px; }
+    .axis-label { fill:#64748b; font-size:12px; }
+    .match-list { display:grid; gap:12px; }
+    .match-card { padding:17px; }
+    .match-head { display:flex; justify-content:space-between; gap:12px; align-items:flex-start; }
+    .badge { color:#2448ad; background:#eaf0ff; border-radius:999px; padding:4px 10px; font-size:13px; white-space:nowrap; }
+    .match-times { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:13px 0; }
+    .time-box { border-radius:9px; background:#f7f9fc; padding:10px 12px; }
+    .lyrics { margin:7px 0 0; font-size:17px; color:var(--ink); }
+    .word-list { display:flex; flex-wrap:wrap; gap:7px; margin-top:8px; }
+    .word { display:inline-flex; gap:5px; align-items:baseline; background:#f0f5ff; padding:5px 8px; border-radius:7px; }
+    .word small { color:var(--blue); font-size:11px; }
+    .pitch-row { margin-top:14px; border-top:1px solid var(--line); padding-top:12px; }
+    audio { width:100%; }
+    .warning { background:#fff8e6; border:1px solid #f5d78b; border-radius:9px; padding:12px; color:#73530c; }
+    @media (max-width:760px) { .summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } .upload-grid,.match-times,.audio-grid { grid-template-columns:1fr; } .match-head { display:block; } .badge { display:inline-block; margin-top:8px; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>人聲旋律比對</h1>
+    <p>上傳兩首 MP3。系統分離人聲、估計音高、辨識歌詞，再找出旋律走向相近的片段。</p>
+  </header>
+  <section class="panel">
+    <form id="compare-form">
+      <div class="upload-grid">
+        <div><label for="file-a">歌曲 A</label><input id="file-a" name="file_a" type="file" accept="audio/mpeg,.mp3" required></div>
+        <div><label for="file-b">歌曲 B</label><input id="file-b" name="file_b" type="file" accept="audio/mpeg,.mp3" required></div>
+      </div>
+      <div class="submit-row"><button id="submit" type="submit">開始比對</button><span id="status" role="status"></span></div>
+    </form>
+  </section>
+  <section id="results" aria-live="polite"></section>
+</main>
+<script>
+const form = document.querySelector('#compare-form');
+const statusEl = document.querySelector('#status');
+const results = document.querySelector('#results');
+const submit = document.querySelector('#submit');
+let currentAudio = [];
+
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined && text !== null) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+function timeLabel(seconds) {
+  const n = Math.max(0, Math.floor(Number(seconds) || 0));
+  return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
+}
+function metric(value, label) {
+  const box = el('div', null, 'metric');
+  box.append(el('strong', value));
+  box.append(el('span', label));
+  return box;
+}
+function renderTimeline(data) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 1000 116');
+  svg.setAttribute('class', 'timeline');
+  const durations = [data.summary.song_a_duration_seconds, data.summary.song_b_duration_seconds];
+  const keys = ['song_a', 'song_b'];
+  const labels = ['歌曲 A', '歌曲 B'];
+  const colors = ['#3157c8', '#0d9488'];
+  keys.forEach((key, row) => {
+    const y = 28 + row * 43;
+    const label = document.createElementNS(svg.namespaceURI, 'text');
+    label.setAttribute('x', '0'); label.setAttribute('y', String(y + 12)); label.setAttribute('class', 'track-label'); label.textContent = labels[row]; svg.append(label);
+    const x0 = 84, width = 896;
+    const base = document.createElementNS(svg.namespaceURI, 'rect');
+    base.setAttribute('x', x0); base.setAttribute('y', y); base.setAttribute('width', width); base.setAttribute('height', '18'); base.setAttribute('rx', '5'); base.setAttribute('fill', '#e8edf5'); svg.append(base);
+    data.similar_sections.forEach((match, i) => {
+      const duration = Math.max(1, durations[row] || 1);
+      const start = match[key].start_seconds;
+      const end = match[key].end_seconds;
+      const rect = document.createElementNS(svg.namespaceURI, 'rect');
+      rect.setAttribute('x', String(x0 + width * start / duration));
+      rect.setAttribute('y', y); rect.setAttribute('width', String(Math.max(3, width * (end - start) / duration)));
+      rect.setAttribute('height', '18'); rect.setAttribute('rx', '4'); rect.setAttribute('fill', colors[row]); rect.setAttribute('opacity', String(Math.max(.45, 1 - i * .025)));
+      const tip = document.createElementNS(svg.namespaceURI, 'title');
+      tip.textContent = `${labels[row]} ${timeLabel(start)}–${timeLabel(end)}`;
+      rect.append(tip);
+      svg.append(rect);
+    });
+    const axis = document.createElementNS(svg.namespaceURI, 'text');
+    axis.setAttribute('x', String(x0)); axis.setAttribute('y', String(y + 31)); axis.setAttribute('class', 'axis-label'); axis.textContent = `0:00 — ${timeLabel(durations[row])}`; svg.append(axis);
+  });
+  return svg;
+}
+function renderWords(parent, words) {
+  if (!words || !words.length) { parent.append(el('p', '沒有可靠的歌詞辨識結果。可先依時間聽原音確認。', 'muted')); return; }
+  const row = el('div', null, 'word-list');
+  words.forEach(item => {
+    const chip = el('span', null, 'word');
+    chip.append(el('span', item.word));
+    const notes = [...new Set((item.pitches || []).map(p => p.note))];
+    chip.append(el('small', notes.length ? notes.join(' · ') : '未估到音高'));
+    row.append(chip);
+  });
+  parent.append(row);
+}
+function renderMatch(match, index) {
+  const card = el('article', null, 'match-card');
+  const head = el('div', null, 'match-head');
+  head.append(el('h3', `相似片段 ${index + 1}`));
+  head.append(el('span', `旋律輪廓 ${Math.round(match.melody_similarity * 100)}% · ${match.matched_notes} 個音`, 'badge'));
+  card.append(head);
+  const times = el('div', null, 'match-times');
+  [['歌曲 A', match.song_a], ['歌曲 B', match.song_b]].forEach(([label, range]) => {
+    const box = el('div', null, 'time-box');
+    box.append(el('strong', label));
+    box.append(el('div', `${timeLabel(range.start_seconds)} – ${timeLabel(range.end_seconds)} (${(range.end_seconds - range.start_seconds).toFixed(1)} 秒)`));
+    times.append(box);
+  });
+  card.append(times);
+  card.append(el('p', `速度比例 B/A：${match.tempo_ratio_b_to_a ?? '—'}。比對允許整體移調。`, 'muted'));
+  const lyrics = el('div');
+  [['歌曲 A 歌詞與音高', match.pitch_by_word_a], ['歌曲 B 歌詞與音高', match.pitch_by_word_b]].forEach(([label, words]) => {
+    const section = el('div', null, 'pitch-row');
+    section.append(el('strong', label));
+    renderWords(section, words);
+    lyrics.append(section);
+  });
+  card.append(lyrics);
+  return card;
+}
+function render(data, files) {
+  results.replaceChildren();
+  const summary = el('section', null, 'panel');
+  summary.append(el('h2', '整首歌摘要'));
+  summary.append(el('p', `${data.song_a}  ↔  ${data.song_b}`));
+  const grid = el('div', null, 'summary-grid');
+  grid.append(metric(data.summary.similar_section_count, '找到的相似區段'));
+  grid.append(metric(`${Math.round(data.summary.overall_melody_similarity * 100)}%`, '候選區段加權旋律分數'));
+  grid.append(metric(`${data.summary.song_a_coverage_percent}%`, '歌曲 A 被候選片段覆蓋'));
+  grid.append(metric(`${data.summary.song_b_coverage_percent}%`, '歌曲 B 被候選片段覆蓋'));
+  summary.append(grid);
+  summary.append(renderTimeline(data));
+  summary.append(el('p', data.summary.score_note, 'muted'));
+  const audioGrid = el('div', null, 'audio-grid');
+  files.forEach((file, i) => {
+    const wrap = el('div');
+    wrap.append(el('strong', i === 0 ? '歌曲 A' : '歌曲 B'));
+    const audio = document.createElement('audio'); audio.controls = true; audio.src = URL.createObjectURL(file); currentAudio.push(audio); wrap.append(audio); audioGrid.append(wrap);
+  });
+  summary.append(audioGrid);
+  results.append(summary);
+
+  if (data.transcription_status.song_a !== 'ok' || data.transcription_status.song_b !== 'ok') {
+    results.append(el('div', '至少一首歌的歌詞辨識沒有成功。相似區段仍可參考，但歌詞與音高對照可能缺少內容。', 'warning'));
+  }
+  const listPanel = el('section', null, 'panel');
+  listPanel.append(el('h2', '候選相似片段'));
+  if (!data.similar_sections.length) listPanel.append(el('p', '目前沒有找到符合門檻的旋律片段。'));
+  const list = el('div', null, 'match-list');
+  data.similar_sections.forEach((match, index) => list.append(renderMatch(match, index)));
+  listPanel.append(list); results.append(listPanel);
+}
+
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  const fileA = document.querySelector('#file-a').files[0];
+  const fileB = document.querySelector('#file-b').files[0];
+  if (!fileA || !fileB) return;
+  currentAudio.forEach(audio => URL.revokeObjectURL(audio.src)); currentAudio = [];
+  results.replaceChildren(); submit.disabled = true;
+  statusEl.textContent = '分離人聲、估音高和辨識歌詞中；第一次載入模型可能需要幾分鐘。';
+  const body = new FormData(); body.append('file_a', fileA); body.append('file_b', fileB);
+  try {
+    const response = await fetch('/compare', { method:'POST', body });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+    render(data, [fileA, fileB]);
+    statusEl.textContent = '比對完成。';
+  } catch (error) {
+    statusEl.textContent = `比對失敗：${error.message}`;
+  } finally { submit.disabled = false; }
+});
+</script>
+</body>
+</html>
